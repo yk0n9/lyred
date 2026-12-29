@@ -1,516 +1,309 @@
-use std::path::Path;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
-use crossbeam::atomic::AtomicCell;
-use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
-use parking_lot::RwLock;
-use rayon::slice::ParallelSliceMut;
+use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
 
-use crate::maps::{get_map, release_all};
-use crate::ui::play::{Mode, PlayMode};
-use crate::{COUNT, LOCAL, POOL, TIME_SHIFT};
+use crate::{config::Mode, maps::accepts_note};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    Playing,
-    Stop,
-    Pause,
-}
-
-pub static PLAYING: AtomicCell<bool> = AtomicCell::new(false);
-pub static STATE: AtomicCell<State> = AtomicCell::new(State::Stop);
-pub static SPEED: AtomicCell<f32> = AtomicCell::new(1.0);
-pub static CURRENT_MIDI: AtomicCell<usize> = AtomicCell::new(0);
-
-pub fn is_playing() -> bool {
-    !matches!(STATE.load(), State::Stop)
-}
-
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Midi {
-    pub name: Arc<RwLock<Option<String>>>,
-    pub events: Arc<RwLock<Vec<Event>>>,
-    pub fps: Arc<AtomicCell<f32>>,
-    pub tracks: Arc<RwLock<Vec<Vec<RawEvent>>>>,
-    pub track_num: Arc<RwLock<Vec<(bool, usize, String)>>>,
-    pub track_keys: Arc<RwLock<Vec<Vec<TrackKey>>>>,
-    pub hit_rate: Arc<AtomicCell<f32>>,
-    pub midis: Arc<RwLock<Vec<String>>>,
+    pub path: PathBuf,
+    pub tracks: Vec<Track>,
+    clock: Clock,
+    sequential: bool,
+}
+
+#[derive(Debug)]
+pub struct Track {
+    pub name: String,
+    pub enabled: bool,
+    pub transposition: i32,
+    pub signatures: Vec<KeySignature>,
+    events: Vec<RawEvent>,
+    end_tick: u64,
+}
+
+#[derive(Debug)]
+pub struct KeySignature {
+    tick: u64,
+    pub accidentals: i8,
+    pub transposition: i32,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct TrackKey {
-    pub tick: u32,
-    pub key: i32,
-    pub backup: i32,
-    pub real: i32,
+enum Clock {
+    Metrical(u16),
+    Timecode(f64),
 }
 
-impl Default for Midi {
-    fn default() -> Self {
-        Self::new()
+impl Clock {
+    fn seconds(self, ticks: u64, tempo: u32) -> f64 {
+        match self {
+            Self::Metrical(division) => ticks as f64 * f64::from(tempo) / f64::from(division) / 1e6,
+            Self::Timecode(ticks_per_second) => ticks as f64 / ticks_per_second,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RawEvent {
+    tick: u64,
+    kind: EventKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum EventKind {
+    Tempo(u32),
+    Note { channel: u8, pitch: u8, on: bool },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Note {
+    pub at: Duration,
+    pub pitch: i32,
+    pub on: bool,
+    pub id: usize,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Timeline {
+    pub notes: Arc<[Note]>,
+    pub duration: Duration,
+    pub total_notes: usize,
+    pub mapped_notes: usize,
+}
+
+impl Timeline {
+    pub fn playable_notes(&self) -> usize {
+        self.mapped_notes
+    }
+
+    pub fn at_or_after(&self, position: Duration) -> usize {
+        self.notes.partition_point(|note| note.at < position)
     }
 }
 
 impl Midi {
-    #[inline]
-    pub fn new() -> Self {
-        Midi {
-            name: Arc::new(RwLock::new(None)),
-            events: Arc::new(RwLock::new(vec![])),
-            fps: Arc::new(Default::default()),
-            tracks: Arc::new(RwLock::new(vec![])),
-            track_num: Arc::new(RwLock::new(vec![])),
-            track_keys: Arc::new(RwLock::new(vec![])),
-            hit_rate: Arc::new(Default::default()),
-            midis: Arc::new(RwLock::new(vec![])),
-        }
-    }
-
-    fn play<F: Fn(i32, bool)>(&self, offset: i32, f: F, mode: Mode) {
-        let sleeper = spin_sleep::SpinSleeper::default();
-        let events = self.events.read();
-        let mut start_time = Instant::now();
-        let mut input_time = 0.0;
-        let mut i = 0;
-        while i < events.len() {
-            if TIME_SHIFT.load() {
-                TIME_SHIFT.store(false);
-                i = LOCAL.load();
-                input_time = events[i].delay;
-                start_time = Instant::now();
-            } else {
-                LOCAL.store(i);
+    pub fn load(path: PathBuf) -> Result<Self, String> {
+        let name = display_name(&path);
+        let data = fs::read(&path).map_err(|error| format!("无法读取 {name}：{error}"))?;
+        let smf = Smf::parse(&data).map_err(|error| format!("无法解析 {name}：{error}"))?;
+        let clock = match smf.header.timing {
+            Timing::Metrical(ticks) if ticks.as_int() > 0 => Clock::Metrical(ticks.as_int()),
+            Timing::Timecode(fps, ticks) if ticks > 0 => {
+                Clock::Timecode(f64::from(fps.as_f32()) * f64::from(ticks))
             }
-            let e = events[i];
-            i += 1;
-
-            input_time += e.delay / SPEED.load();
-            if let current @ 1.. = (input_time - start_time.elapsed().as_micros() as f32) as u64 {
-                sleeper.sleep(Duration::from_micros(current));
-            }
-            match STATE.load() {
-                State::Playing => f(e.press + offset, e.is_on),
-                State::Pause => {
-                    while STATE.load() == State::Pause {}
-                    input_time = e.delay;
-                    start_time = Instant::now();
-                    i -= 1;
-                }
-                State::Stop => break,
-            }
-        }
-        if matches!(mode, Mode::DeltaForce) {
-            release_all();
-        }
-    }
-
-    pub fn init(self, mode: Mode) {
-        POOL.spawn(move || {
-            if let Some(ref path) = rfd::FileDialog::new()
-                .add_filter("MIDI File", &["mid"])
-                .pick_file()
-            {
-                self.read_midi(path, mode);
-            }
-        });
-    }
-
-    pub fn read_midi(&self, path: impl AsRef<Path>, mode: Mode) {
-        let path = path.as_ref();
-        let file = std::fs::read(path).unwrap_or_default();
-        let Ok(smf) = Smf::parse(&file) else {
-            return;
+            _ => return Err(format!("{name} 的 MIDI 时间分辨率为零")),
         };
-        self.name.write().replace(
-            path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        );
-        self.fps.store(match smf.header.timing {
-            Timing::Metrical(fps) => fps.as_int() as f32,
-            Timing::Timecode(fps, timing) => timing as f32 * fps.as_f32(),
-        });
-        let track_len = smf.tracks.len();
-
-        let mut track_keys = Vec::with_capacity(track_len);
-        let mut track_num = Vec::with_capacity(track_len);
-        *self.tracks.write() = smf
+        let tracks = smf
             .tracks
             .into_iter()
             .enumerate()
-            .map(|(index, track)| {
-                let mut tick = 0;
-                let mut track_name = String::from("Untitle");
-                let mut keys = vec![];
-                let events = track
-                    .into_iter()
-                    .map(|e| {
-                        tick += e.delta.as_int();
-                        let event = match e.kind {
-                            TrackEventKind::Meta(MetaMessage::TrackName(name)) => {
-                                track_name = String::from_utf8_lossy(name).to_string();
-                                ValidEvent::Other
-                            }
-                            TrackEventKind::Meta(MetaMessage::Tempo(t)) => {
-                                ValidEvent::Tempo(t.as_int())
-                            }
-                            TrackEventKind::Meta(MetaMessage::KeySignature(key, _)) => {
-                                keys.push(TrackKey {
-                                    tick,
-                                    key: key as i32,
-                                    backup: key as i32,
-                                    real: 0,
-                                });
-                                ValidEvent::Other
-                            }
-                            TrackEventKind::Midi {
-                                message: MidiMessage::NoteOn { key, vel },
-                                ..
-                            } => {
-                                if vel > 0 {
-                                    ValidEvent::NoteOn(key.as_int() as i32)
-                                } else {
-                                    ValidEvent::NoteOff(key.as_int() as i32)
-                                }
-                            }
-                            TrackEventKind::Midi {
-                                message: MidiMessage::NoteOff { key, .. },
-                                ..
-                            } => ValidEvent::NoteOff(key.as_int() as i32),
-                            _ => ValidEvent::Other,
-                        };
-                        RawEvent { event, tick }
-                    })
-                    .collect::<Vec<_>>();
-                track_keys.push(keys);
-                track_num.push((true, index, track_name));
-                events
-            })
-            .collect::<Vec<_>>();
-
-        *self.track_keys.write() = track_keys;
-        *self.track_num.write() = track_num;
-        self.merge_tracks(&(0..track_len).collect::<Vec<_>>(), 0, mode);
-    }
-
-    pub fn merge_tracks(&self, indices: &[usize], offset: i32, mode: Mode) {
-        const DEFAULT_TEMPO_MPQ: u32 = 500000;
-
-        let mut current = vec![];
-        let mut tracks = self.tracks.read().to_vec();
-        let track_keys = self.track_keys.read();
-        for (index, events) in tracks.iter_mut().enumerate() {
-            let mut keys = track_keys[index].iter().peekable();
-            let mut next = keys.next();
-            events.iter_mut().for_each(|event| {
-                let mut cond = true;
-                if let Some(next) = next {
-                    cond = if let Some(peek) = keys.peek() {
-                        (next.tick..peek.tick).contains(&event.tick)
-                    } else {
-                        (next.tick..).contains(&event.tick)
+            .map(|(index, raw)| {
+                let mut track = Track {
+                    name: format!("音轨 {}", index + 1),
+                    enabled: true,
+                    transposition: 0,
+                    signatures: Vec::new(),
+                    events: Vec::new(),
+                    end_tick: 0,
+                };
+                for event in raw {
+                    track.end_tick += u64::from(event.delta.as_int());
+                    let kind = match event.kind {
+                        TrackEventKind::Meta(MetaMessage::TrackName(name)) if !name.is_empty() => {
+                            track.name = String::from_utf8_lossy(name).into_owned();
+                            continue;
+                        }
+                        TrackEventKind::Meta(MetaMessage::Tempo(tempo)) if tempo.as_int() > 0 => {
+                            EventKind::Tempo(tempo.as_int())
+                        }
+                        TrackEventKind::Meta(MetaMessage::KeySignature(accidentals, _)) => {
+                            track.signatures.push(KeySignature {
+                                tick: track.end_tick,
+                                accidentals,
+                                transposition: 0,
+                            });
+                            continue;
+                        }
+                        TrackEventKind::Midi { channel, message } => match message {
+                            MidiMessage::NoteOn { key, vel } => EventKind::Note {
+                                channel: channel.as_int(),
+                                pitch: key.as_int(),
+                                on: vel.as_int() > 0,
+                            },
+                            MidiMessage::NoteOff { key, .. } => EventKind::Note {
+                                channel: channel.as_int(),
+                                pitch: key.as_int(),
+                                on: false,
+                            },
+                            _ => continue,
+                        },
+                        _ => continue,
                     };
-                    match event.event {
-                        ValidEvent::NoteOn(ref mut note) | ValidEvent::NoteOff(ref mut note) => {
-                            if cond {
-                                *note += next.real;
-                            }
-                        }
-                        _ => {}
-                    }
+                    track.events.push(RawEvent {
+                        tick: track.end_tick,
+                        kind,
+                    });
                 }
-                if !cond {
-                    next = keys.next();
-                }
-
-                if indices.contains(&index) || event.event.is_tempo() {
-                    current.push(*event);
-                }
-            });
-        }
-        current.par_sort_by_key(|e| (e.tick, matches!(e.event, ValidEvent::NoteOn(_))));
-
-        if matches!(mode, Mode::DeltaForce) {
-            use std::collections::HashMap;
-
-            let mut max_note_map: HashMap<u32, i32> = HashMap::new();
-            for e in &current {
-                if let ValidEvent::NoteOn(note) = e.event {
-                    if Self::is_valid_note(mode, note + offset) {
-                        max_note_map
-                            .entry(e.tick)
-                            .and_modify(|m| *m = (*m).max(note))
-                            .or_insert(note);
-                    }
-                }
-            }
-
-            let mut active_note_counts: HashMap<i32, usize> = HashMap::new();
-            let mut last_retained_noteon: Option<(u32, i32)> = None;
-
-            current.retain(|e| match e.event {
-                ValidEvent::NoteOn(note) => {
-                    if max_note_map.get(&e.tick) == Some(&note) {
-                        if last_retained_noteon == Some((e.tick, note)) {
-                            return false;
-                        }
-                        last_retained_noteon = Some((e.tick, note));
-
-                        *active_note_counts.entry(note).or_default() += 1;
-                        true
-                    } else {
-                        false
-                    }
-                }
-                ValidEvent::NoteOff(note) => {
-                    if let std::collections::hash_map::Entry::Occupied(mut entry) =
-                        active_note_counts.entry(note)
-                    {
-                        let count = entry.get_mut();
-                        *count -= 1;
-                        if *count == 0 {
-                            entry.remove();
-                        }
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => true,
-            });
-        }
-
-        let mut tick = 0;
-        let mut tempo = DEFAULT_TEMPO_MPQ;
-        let mut time = 0;
-        let mut count = Vec::with_capacity(current.len());
-        *self.events.write() = current
-            .into_iter()
-            .filter_map(|event| match event.event {
-                ValidEvent::NoteOn(press) => {
-                    let delay = Self::tick2micros(event.tick - tick, tempo, self.fps.load());
-                    time += delay as usize;
-                    count.push(time);
-                    tick = event.tick;
-                    Some(Event {
-                        press,
-                        delay,
-                        is_on: true,
-                    })
-                }
-                ValidEvent::NoteOff(press) => {
-                    let delay = Self::tick2micros(event.tick - tick, tempo, self.fps.load());
-                    time += delay as usize;
-                    count.push(time);
-                    tick = event.tick;
-                    Some(Event {
-                        press,
-                        delay,
-                        is_on: false,
-                    })
-                }
-                ValidEvent::Tempo(t) => {
-                    tempo = t;
-                    None
-                }
-                _ => None,
+                track
             })
             .collect();
-        *COUNT.write() = count;
-        self.hit_rate.store(self.detect(mode, offset));
+        Ok(Self {
+            path,
+            tracks,
+            clock,
+            sequential: smf.header.format == Format::Sequential,
+        })
     }
 
-    pub fn playback(&self, offset: i32, mode: Mode) {
-        let send = get_map(mode);
-        PLAYING.store(true);
-        self.play(offset, send, mode);
-        PLAYING.store(false);
-        LOCAL.store(0);
-    }
-
-    pub fn playback_one(self, offset: i32, mode: Mode, once: bool) {
-        POOL.spawn(move || {
-            loop {
-                self.playback(offset, mode);
-                if STATE.load() == State::Stop || once {
-                    break;
-                }
+    pub fn timeline(&self, offset: i32, mode: Mode) -> Timeline {
+        let mut notes = Vec::new();
+        let mut base = 0.0;
+        if self.sequential {
+            for track in self.tracks.iter().filter(|track| track.enabled) {
+                base += self.add_tracks(std::slice::from_ref(track), base, offset, &mut notes);
             }
-            STATE.store(State::Stop);
-        });
-    }
-
-    pub fn playback_list(
-        self,
-        mut index: usize,
-        dir_path: impl AsRef<Path>,
-        mode: Mode,
-        random: bool,
-    ) {
-        let path = dir_path.as_ref().to_path_buf();
-        let max = self.midis.read().len();
-        POOL.spawn(move || loop {
-            if index < max {
-                let midis = self.midis.read();
-                let file = midis[index].as_str();
-                CURRENT_MIDI.store(index);
-                self.read_midi(path.join(file), mode);
-                self.playback(0, mode);
-                if let State::Stop = STATE.load() {
-                    break;
-                }
-                if random {
-                    index = rand::random_range(0..max);
-                } else {
-                    index += 1;
-                }
-            } else {
-                index = 0;
-            }
-        });
-    }
-
-    pub fn playback_by(self, path: impl AsRef<Path>, offset: i32, play_mode: PlayMode, mode: Mode) {
-        match play_mode {
-            PlayMode::Once | PlayMode::OneLoop => {
-                STATE.store(State::Playing);
-                self.playback_one(offset, mode, matches!(play_mode, PlayMode::Once));
-            }
-            PlayMode::Loop | PlayMode::Random => {
-                if !self.midis.read().is_empty() {
-                    STATE.store(State::Playing);
-                    self.playback_list(
-                        CURRENT_MIDI.load(),
-                        path,
-                        mode,
-                        play_mode.eq(&PlayMode::Random),
-                    );
-                }
-            }
-        }
-    }
-
-    pub fn detect(&self, mode: Mode, offset: i32) -> f32 {
-        let events = self.events.read();
-        let mut total_notes = 0;
-        let mut count = 0;
-
-        events.iter().for_each(|e| {
-            if e.is_on {
-                total_notes += 1;
-                if Self::is_valid_note(mode, e.press + offset) {
-                    count += 1;
-                }
-            }
-        });
-
-        if total_notes == 0 {
-            0.0
         } else {
-            count as f32 / total_notes as f32
+            base = self.add_tracks(&self.tracks, base, offset, &mut notes);
         }
-    }
-
-    #[inline]
-    pub fn is_valid_note(mode: Mode, note: i32) -> bool {
-        match mode {
-            Mode::GenShin => {
-                const GENSHIN_MAP: &[i32] = &[
-                    24, 26, 28, 29, 31, 33, 35, 36, 38, 40, 41, 43, 45, 47, 48, 50, 52, 53, 55, 57,
-                    59, 60, 62, 64, 65, 67, 69, 71, 72, 74, 76, 77, 79, 81, 83, 84, 86, 88, 89, 91,
-                    93, 95,
-                ];
-                GENSHIN_MAP.binary_search(&note).is_ok()
-            }
-            Mode::VRChat => (36..=95).contains(&note),
-            Mode::DeltaForce => (48..=85).contains(&note),
-        }
-    }
-
-    #[inline]
-    fn tick2micros(tick: u32, tempo_mpq: u32, fps: f32) -> f32 {
-        tick as f32 * tempo_mpq as f32 / fps
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    fn convert_tempo(mut tempo: f32) -> f32 {
-        if tempo <= 0.0 {
-            tempo = 1.0;
-        }
-        60000000.0 / tempo
-    }
-
-    pub fn current_range(&self) -> Vec<usize> {
-        self.track_num
-            .read()
-            .iter()
-            .filter_map(
-                |(enable, index, _)| {
-                    if *enable {
-                        Some(*index)
-                    } else {
-                        None
-                    }
-                },
-            )
-            .collect()
-    }
-
-    pub fn get_midis_path(&self, path: impl AsRef<Path>) {
-        let Ok(entry) = path.as_ref().read_dir() else {
-            return;
+        let total_notes = notes.iter().filter(|note| note.on).count();
+        let duration = if total_notes == 0 {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(base)
         };
-        let midis = entry
-            .into_iter()
-            .filter_map(|entry| {
-                let Ok(entry) = entry else {
-                    return None;
-                };
-                if entry.path().extension().unwrap_or_default().eq("mid") {
-                    Some(entry.file_name().to_string_lossy().to_string())
-                } else {
-                    None
-                }
+        notes.retain(|note| accepts_note(mode, note.pitch));
+        let mapped_notes = notes.iter().filter(|note| note.on).count();
+        if mode == Mode::DeltaForce {
+            keep_highest_notes(&mut notes);
+        }
+        Timeline {
+            notes: notes.into(),
+            duration,
+            total_notes,
+            mapped_notes,
+        }
+    }
+
+    fn add_tracks(&self, tracks: &[Track], base: f64, offset: i32, notes: &mut Vec<Note>) -> f64 {
+        // Tempo events from muted tracks still control simultaneous MIDI tracks.
+        let mut events: Vec<_> = tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(index, track)| {
+                track
+                    .events
+                    .iter()
+                    .filter(move |event| track.enabled || matches!(event.kind, EventKind::Tempo(_)))
+                    .map(move |event| (event.tick, index, event.kind))
             })
-            .collect::<Vec<_>>();
-        CURRENT_MIDI.store(0);
-        *self.midis.write() = midis;
+            .collect();
+        events.sort_by_key(|&(tick, _, _)| tick);
+        let mut active = HashMap::<_, VecDeque<_>>::new();
+        let mut last_tick = 0;
+        let mut seconds = 0.0;
+        let mut tempo = 500_000;
+        for (tick, index, kind) in events {
+            seconds += self.clock.seconds(tick - last_tick, tempo);
+            last_tick = tick;
+            match kind {
+                EventKind::Tempo(value) => tempo = value,
+                EventKind::Note { channel, pitch, on } => {
+                    let voice = (index, channel, pitch);
+                    let (pitch, id) = if on {
+                        let track = &tracks[index];
+                        let signature = track.signatures.partition_point(|key| key.tick <= tick);
+                        let shift = signature
+                            .checked_sub(1)
+                            .map_or(0, |i| track.signatures[i].transposition);
+                        let note = (
+                            i32::from(pitch) + offset + track.transposition + shift,
+                            notes.len(),
+                        );
+                        active.entry(voice).or_default().push_back(note);
+                        note
+                    } else {
+                        let Some(note) = active.get_mut(&voice).and_then(VecDeque::pop_front)
+                        else {
+                            continue;
+                        };
+                        note
+                    };
+                    notes.push(Note {
+                        at: Duration::from_secs_f64(base + seconds),
+                        pitch,
+                        on,
+                        id,
+                    });
+                }
+            }
+        }
+        let end_tick = tracks
+            .iter()
+            .map(|track| track.end_tick)
+            .max()
+            .unwrap_or(last_tick);
+        seconds + self.clock.seconds(end_tick - last_tick, tempo)
     }
+}
 
-    pub fn switch_midi(&self, index: usize, path: impl AsRef<Path>, mode: Mode) {
-        CURRENT_MIDI.store(index);
-        STATE.store(State::Stop);
-        self.read_midi(path, mode);
+fn keep_highest_notes(notes: &mut Vec<Note>) {
+    let mut read = 0;
+    let mut write = 0;
+    let mut active = None;
+    while read < notes.len() {
+        let end = read + notes[read..].partition_point(|note| note.at == notes[read].at);
+        let highest = notes[read..end]
+            .iter()
+            .filter(|note| note.on)
+            .max_by_key(|note| note.pitch)
+            .map(|note| note.id);
+        for index in read..end {
+            let note = notes[index];
+            if note.on && Some(note.id) == highest {
+                active = Some(note.id);
+            } else if !note.on && active == Some(note.id) {
+                active = None;
+            } else {
+                continue;
+            }
+            notes[write] = note;
+            write += 1;
+        }
+        read = end;
     }
+    notes.truncate(write);
 }
 
-#[derive(Debug, Copy, Clone)]
-enum ValidEvent {
-    NoteOn(i32),
-    NoteOff(i32),
-    Tempo(u32),
-    Other,
+pub fn is_midi(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("mid") || extension.eq_ignore_ascii_case("midi")
+        })
 }
 
-impl ValidEvent {
-    fn is_tempo(&self) -> bool {
-        matches!(self, ValidEvent::Tempo(_))
+pub fn scan_directory(dir: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if is_midi(&path) && path.is_file() {
+            files.push(path);
+        }
     }
+    files.sort_by_cached_key(|path| display_name(path).to_lowercase());
+    Ok(files)
 }
 
-#[derive(Debug, Copy, Clone)]
-pub struct RawEvent {
-    event: ValidEvent,
-    tick: u32,
-}
-
-#[derive(Debug, Copy, Clone)]
-pub struct Event {
-    pub press: i32,
-    pub delay: f32,
-    pub is_on: bool,
+pub fn display_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }

@@ -2,16 +2,13 @@ cl:
     cargo update
     cargo clean
 
-b: cl
-    cargo build --release
-    cp target/release/lyred.exe lyred.exe
+b: cl build
 
 build:
-    cargo build --release
-    cp ./target/release/lyred.exe ./lyred.exe
+    cargo build --release --locked
 
-run: build
-    ./lyred
+run:
+    cargo run --release --locked
 
 push msg:
     git commit -m "{{msg}}"

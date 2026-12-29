@@ -4,23 +4,20 @@ version = "1.2.0"
 edition = "2021"
 build = "build.rs"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
 [dependencies]
-midly = "0.5"
-rayon = "1"
-image = "0.25"
-eframe = "0.32"
-rfd = "0.15"
-parking_lot = "0.12"
-font-kit = "0.14"
-winapi = { version = "0.3", features = ["winuser"] }
+cpui = "0.4.3"
+device_query = "4.0.1"
+directories = "6"
+enigo = { version = "0.6.1", default-features = false, features = ["x11rb"] }
+midly = { version = "0.5", default-features = false, features = ["std"] }
+rand = "0.10"
 ron = "0.12"
 serde = { version = "1", features = ["derive"] }
-crossbeam = "0.8"
-rand = "0.10"
 strum = { version = "0.28", features = ["derive"] }
-spin_sleep = "1"
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-graphics = "0.25"
 
 [build-dependencies]
 embed-resource = "3"
